@@ -215,7 +215,7 @@ func (h *ChatHandler) handleAccountFallback(
 	// resolver then burned a second pass falling through its pin. Filter the
 	// live set first; an all-parked list is kept as-is so the existing
 	// "all excluded / all in cooldown" answer still applies.
-	allConns = filterCodexQuotaExhausted(provider, allConns)
+	allConns = filterCodexQuotaExhausted(ctx, provider, allConns)
 
 	// Codex plan order ranks the candidates by tier and replaces the strategy
 	// sweep for Codex, the same trade the direct selection path makes: the
@@ -301,10 +301,11 @@ func (h *ChatHandler) handleAccountFallback(
 			continue
 		}
 		apiKey := extractAPIKey(connData)
-		// agy-acp is credential-resolved by the executor from either a
-		// referenced antigravity connection or copied tokens, so a blank
+		// The ACP providers are credential-resolved by the executor (agy-acp
+		// from a referenced antigravity connection or copied tokens,
+		// opencode-acp from the CLI's own signed-in session), so a blank
 		// apiKey on the connection is valid.
-		acpOptional := provider == "agy-acp" && connData != nil
+		acpOptional := isACPProvider(provider) && connData != nil
 		if apiKey == "" && !customJSONKeyOptional(connData) && !acpOptional {
 			providerCfg, pErr := h.getProviderConfigCtx(ctx, provider, connData)
 			if pErr == nil && providerCfg.DefaultAPIKey != "" {

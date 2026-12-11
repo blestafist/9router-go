@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"9router/proxy/internal/handlerutil"
+	"9router/proxy/internal/headerquota"
 	"9router/proxy/internal/log"
 	"9router/proxy/internal/middleware"
 	"9router/proxy/internal/observ"
@@ -127,6 +128,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	// the requested id for logs/usage; wireModel is suffix-free.
 	body, wireModel, thinkingIntent := h.prepareInboundThinking(ctx, provider, model, body, f.Endpoint == "/v1/v1/messages" || f.Endpoint == "/v1/messages")
 	ctx = translator.WithUsageCapture(ctx)
+	ctx = headerquota.WithConnectionID(ctx, connectionID)
 
 	providerCfg, err := h.getProviderConfigCtx(ctx, provider, connData)
 	if err != nil {
@@ -175,7 +177,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	if apiKey == "" {
 		if providerCfg.DefaultAPIKey != "" {
 			apiKey = providerCfg.DefaultAPIKey
-		} else if !customJSONKeyOptional(connData) && provider != "agy-acp" {
+		} else if !customJSONKeyOptional(connData) && !isACPProvider(provider) {
 			return &upstreamError{StatusCode: http.StatusUnauthorized, Body: []byte(`{"error":{"message":"no API key found","type":"auth_error","code":401}}`)}
 		}
 	}
@@ -253,6 +255,22 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	// a "text" key — so the model never saw the output of its own tool call and
 	// re-issued the same command forever.
 	pipedBody = claudeBodyForNonClaudeUpstream(pipedBody, claudeNative, provider, model)
+	// A Claude client that declares an Exa/Tavily/BrowserMCP tool is offered
+	// the same capability twice — the MCP tool plus the built-in WebSearch or
+	// WebFetch it duplicates — which strict Claude-compatible upstreams reject.
+	// The superseded built-ins are stripped before dispatch (decolua/9router
+	// open-sse/utils/toolDeduper.js DEDUP_RULES, master 5ae63d228). The gate is
+	// the calling client's wire format, not the translated body shape: a combo
+	// can leave a /v1/messages caller on an OpenAI-shaped body by the time a
+	// later member is tried. It also runs before the OAuth cloaking block
+	// below, which suffixes client tool names with "_ide": matching the
+	// declared names here keeps the rules from being bypassed by that suffix.
+	if translator.ClientFormatFrom(ctx) == translator.ClientFormatClaude {
+		if deduped := translator.DedupeToolsClaudeMCP(pipedBody); len(deduped) != len(pipedBody) {
+			log.Debug("fallback", "deduped MCP web tools", "provider", provider, "model", model)
+			pipedBody = deduped
+		}
+	}
 	var claudeToolMap map[string]string
 	if upstreamClaude {
 		if !claudeNative || bodySpeaksOpenAIChat(pipedBody) {
@@ -391,6 +409,13 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 			// support this tool_choice"); downgrade the pin to auto so the
 			// turn is served instead of failing with 400.
 			pipedBody = executor.NormalizeDeepSeekThinkingToolChoice(pipedBody)
+		}
+		// A model whose capabilities declare forcedToolChoice:false rejects
+		// every pin except "auto"/"required"/"none" with a hard 400; downgrade
+		// the pin before dispatch. The declaration is data (static table,
+		// operator override), never a provider/model name check here.
+		if !providers.GetCapabilitiesForModel(provider, wireModel).CanForceToolChoice() {
+			pipedBody = executor.DowngradeForcedToolChoice(pipedBody)
 		}
 	}
 
@@ -730,6 +755,9 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 			ResponseBuf:    &streamNoteWriter{w: &metrics.ResponseBuf, note: metrics.NoteOutput},
 			StartTime:      start,
 			TTFT:           &metrics.TTFT,
+			ProxyURL:       subprocessProxyURL(connData),
+			WebSearch:      h.WebSearch,
+			WebFetch:       h.WebFetch,
 		}
 		if provider == "agy-acp" {
 			acpData := map[string]any{}
@@ -807,6 +835,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 					ResponseBuf:    &streamNoteWriter{w: &metrics.ResponseBuf, note: metrics.NoteOutput},
 					StartTime:      start,
 					TTFT:           &metrics.TTFT,
+					ProxyURL:       subprocessProxyURL(connData),
 				}
 				if provider == "agy-acp" {
 					acpData := map[string]any{}
